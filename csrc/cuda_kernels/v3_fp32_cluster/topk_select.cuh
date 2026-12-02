@@ -367,31 +367,48 @@ public:
         }
         DS_XTRACE_END(7);
         DS_XTRACE_START(3);
-        // 3. The k-th largest key P, by 8-bit radix passes over the keys >= threshold.
+        // 3. The k-th largest key P, by radix passes over the candidates (keys >= threshold).
+        //    Candidates of real logits span a few octaves above the threshold, so the first pass
+        //    buckets their top 16 bits relative to the threshold's: 255 steps, all larger keys in
+        //    the last bucket. When P's 16-bit prefix lands below that bucket one pass settles 16
+        //    bits; otherwise the passes start over from bit 31.
+        const uint32_t base_prefix = threshold >> 16;
+        cluster_histogram_pass(smem, pass_idx++, topk, warp_idx, lane_idx, [&](const auto &add) {
+            for (uint32_t i = lane_idx; i < num_candidates; i += 32) {
+                add(min((warp_keys[i] >> 16) - base_prefix, NUM_BUCKETS - 1));
+            }
+        });
         uint32_t prefix = 0;
+        uint32_t resolved_bits = 0;
         uint32_t pivot = 0;
+        bool found = false;
         need = topk;
+        if (smem.pivot_bucket < NUM_BUCKETS - 1) {
+            prefix = base_prefix + smem.pivot_bucket;
+            resolved_bits = 16;
+            need = smem.pivot_need;
+            // All keys of the bucket are taken, so its floor serves as P: the elements > P
+            // and == P are exactly the k largest.
+            found = smem.pivot_whole;
+            pivot = prefix << 16;
+        }
         #pragma unroll 1
-        for (uint32_t digit = 0; digit < 4; ++digit) {
-            const uint32_t shift = 24 - 8 * digit;
-            // Candidates whose bits above `shift + 8` equal `prefix`; the first digit has no prefix.
-            const uint32_t prefix_shift = shift + 8;
+        while (!found) {
+            const uint32_t shift = 24 - resolved_bits;
+            const uint32_t prefix_shift = 32 - resolved_bits;
             cluster_histogram_pass(smem, pass_idx++, need, warp_idx, lane_idx, [&](const auto &add) {
                 for (uint32_t i = lane_idx; i < num_candidates; i += 32) {
                     uint32_t key = warp_keys[i];
-                    if (prefix_shift == 32 || (key >> prefix_shift) == prefix) {
+                    if (resolved_bits == 0 || (key >> prefix_shift) == prefix) {
                         add((key >> shift) & 0xFFu);
                     }
                 }
             });
             prefix = (prefix << 8) | smem.pivot_bucket;
+            resolved_bits += 8;
             need = smem.pivot_need;
-            if (smem.pivot_whole || digit == 3) {
-                // All keys of the bucket are taken, so its floor serves as P: the elements > P
-                // and == P are exactly the k largest.
-                pivot = prefix << shift;
-                break;
-            }
+            found = smem.pivot_whole || resolved_bits == 32;
+            pivot = prefix << (32 - resolved_bits);
         }
 
         DS_XTRACE_END(3);
