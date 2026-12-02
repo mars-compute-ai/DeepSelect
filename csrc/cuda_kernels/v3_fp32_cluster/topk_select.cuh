@@ -168,7 +168,8 @@ public:
 
     struct SharedMemory {
         uint32_t histogram[2][NUM_BUCKETS];     // read by the other CTAs of the cluster
-        uint32_t total[NUM_BUCKETS];
+        CUTE_ALIGNAS(16) uint32_t total[NUM_BUCKETS];
+        uint32_t cta_threshold;                 // read by the other CTAs of the cluster
         uint32_t warp_gt[NUM_WARPS];
         uint32_t warp_eq[NUM_WARPS];
         uint32_t cta_counts[3];                 // #(> P), #(== P), NaN seen; read by the other CTAs
@@ -216,6 +217,10 @@ public:
         uint32_t counts[8];
         *reinterpret_cast<uint4*>(counts) = *reinterpret_cast<const uint4*>(smem.total + lane_idx * 8);
         *reinterpret_cast<uint4*>(counts + 4) = *reinterpret_cast<const uint4*>(smem.total + lane_idx * 8 + 4);
+        find_pivot_bucket_in(smem, counts, need, lane_idx);
+    }
+
+    static __device__ __forceinline__ void find_pivot_bucket_in(SharedMemory &smem, const uint32_t (&counts)[8], uint32_t need, uint32_t lane_idx) {
         uint32_t lane_sum = 0;
         CUTE_UNROLL
         for (uint32_t j = 0; j < 8; ++j) {
@@ -268,6 +273,28 @@ public:
         __syncthreads();
     }
 
+    // A histogram pass over this CTA alone: `smem.total` must be zero on entry and is zero again on
+    // exit; the pivot bucket of the `need`-th largest key is broadcast through shared memory.
+    template<typename ForEachItem>
+    static __device__ __forceinline__ void cta_histogram_pass(
+        SharedMemory &smem, uint32_t need, uint32_t warp_idx, uint32_t lane_idx, const ForEachItem &for_each_item
+    ) {
+        uint32_t histogram_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem.total));
+        for_each_item([&](uint32_t bucket) {
+            uint32_t addr;
+            asm volatile("mad.lo.u32 %0, %1, 4, %2; red.shared.add.u32 [%0], 1;"
+                         : "=r"(addr) : "r"(bucket), "r"(histogram_base) : "memory");
+        });
+        __syncthreads();
+        if (warp_idx == 0) {
+            find_pivot_bucket(smem, need, lane_idx);
+        }
+        __syncthreads();
+        if (threadIdx.x < NUM_BUCKETS) {
+            smem.total[threadIdx.x] = 0;
+        }
+    }
+
     static __device__ __forceinline__ void topk_select_kernel_devfunc(const TopkSelectArgs &args) {
         __shared__ SharedMemory smem;
         extern __shared__ uint4 dynamic_smem[];
@@ -285,6 +312,7 @@ public:
         if (threadIdx.x < NUM_BUCKETS) {
             smem.histogram[0][threadIdx.x] = 0;
             smem.histogram[1][threadIdx.x] = 0;
+            smem.total[threadIdx.x] = 0;
         }
 
         DS_XTRACE_START(1);
@@ -321,20 +349,34 @@ public:
         DS_XTRACE_END(1);
         DS_XTRACE_START(2);
 
-        // 2. Filter threshold from the lane maxima: the floor of the 16-bit prefix holding the k-th
-        //    largest one.
-        uint32_t pass_idx = 0;
-        cluster_histogram_pass(smem, pass_idx++, topk, warp_idx, lane_idx, [&](const auto &add) {
+        // 2. Filter threshold from the lane maxima. Each CTA takes t, the floor of the 16-bit
+        //    prefix holding the ceil(k / CLUSTER_SIZE)-th largest of its own lane maxima, and the
+        //    cluster takes the minimum: every CTA has that many lane maxima >= its t, each a
+        //    distinct element, so at least k elements are >= the threshold and so is the k-th
+        //    largest key P.
+        const uint32_t cta_need = (topk + CLUSTER_SIZE - 1) / CLUSTER_SIZE;
+        cta_histogram_pass(smem, cta_need, warp_idx, lane_idx, [&](const auto &add) {
             add(lane_max >> 24);
         });
-        uint32_t threshold_hi = smem.pivot_bucket;
-        uint32_t need = smem.pivot_need;
-        cluster_histogram_pass(smem, pass_idx++, need, warp_idx, lane_idx, [&](const auto &add) {
-            if ((lane_max >> 24) == threshold_hi) {
+        const uint32_t cta_threshold_hi = smem.pivot_bucket;
+        const uint32_t cta_need_lo = smem.pivot_need;
+        __syncthreads();    // `smem.total` cleared
+        cta_histogram_pass(smem, cta_need_lo, warp_idx, lane_idx, [&](const auto &add) {
+            if ((lane_max >> 24) == cta_threshold_hi) {
                 add((lane_max >> 16) & 0xFFu);
             }
         });
-        const uint32_t threshold = (threshold_hi << 24) | (smem.pivot_bucket << 16);
+        if (threadIdx.x == 0) {
+            smem.cta_threshold = (cta_threshold_hi << 24) | (smem.pivot_bucket << 16);
+        }
+        cluster_sync();
+        uint32_t threshold = ld_shared_cluster(&smem.cta_threshold, lane_idx % CLUSTER_SIZE);
+        CUTE_UNROLL
+        for (uint32_t offset = CLUSTER_SIZE / 2; offset > 0; offset /= 2) {
+            threshold = min(threshold, __shfl_xor_sync(0xFFFFFFFFu, threshold, offset));
+        }
+        uint32_t pass_idx = 0;
+        uint32_t need = topk;
         DS_XTRACE_END(2);
         DS_XTRACE_START(7);
 
