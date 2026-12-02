@@ -201,6 +201,11 @@ void topk(
             return value != nullptr && value[0] == '1';
         }();
         if (use_fp32_cluster && output_index_t == at::kInt && topk_select_fp32_cluster::try_run_topk_select_kernel(args)) {
+            static const bool logged = [] {
+                fprintf(stderr, "DeepSelect: DS_FP32_TOPK_CLUSTER=1 serves fp32 top-k with the cluster kernel\n");
+                return true;
+            }();
+            (void)logged;
             return;
         }
 
