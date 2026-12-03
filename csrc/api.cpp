@@ -17,6 +17,7 @@
 #include "cuda_kernels/v3/topk_select.h"
 #include "cuda_kernels/v3_fp32/topk_select.h"
 #include "cuda_kernels/v3_cluster/topk_select.h"
+#include "cuda_kernels/v3_fp32_cluster/topk_select.h"
 
 #elif defined(DEEP_SELECT_IS_BUILD_ON_ASCEND)
 
@@ -193,6 +194,20 @@ void topk(
     } else {
         TORCH_CHECK((uint32_t)vocab_size < MAX_VOCAB_SIZE,
                     "vocab_size must be < 2^23 for float32 input");
+
+        // Opt-in: a cluster of CTAs per row, same output as the kernels below (see v3_fp32_cluster).
+        static const bool use_fp32_cluster = [] {
+            const char *value = std::getenv("DS_FP32_TOPK_CLUSTER");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (use_fp32_cluster && output_index_t == at::kInt && topk_select_fp32_cluster::try_run_topk_select_kernel(args)) {
+            static const bool logged = [] {
+                fprintf(stderr, "DeepSelect: DS_FP32_TOPK_CLUSTER=1 serves fp32 top-k with the cluster kernel\n");
+                return true;
+            }();
+            (void)logged;
+            return;
+        }
 
         INTEGER_TYPE_SWITCH(output_index_t, OutIdxT, [&]() {
             auto dispatch = [&]<bool SORTED_VALUE, bool SORTED_INDEX, bool RETURN_VALUE>() {
